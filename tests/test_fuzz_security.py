@@ -1,0 +1,37 @@
+import base64
+
+from hypothesis import given, settings, strategies as st
+
+from ticketing.errors import ValidationError
+from ticketing.security import KEY_LENGTH, SALT_LENGTH, verify_password
+from ticketing.services.check_in import CheckInService
+
+SALT = base64.b64encode(b"s" * SALT_LENGTH).decode("ascii")
+KEY = base64.b64encode(b"k" * KEY_LENGTH).decode("ascii")
+
+
+@given(n=st.integers(min_value=0, max_value=2**1024))
+@settings(max_examples=200, deadline=None)
+def test_fuzz_scrypt_cost_never_raises(n: int) -> None:
+    encoded_hash = f"scrypt${n}$8$1${SALT}${KEY}"
+
+    assert verify_password("password123", encoded_hash) is False
+
+
+@given(encoded_hash=st.text(max_size=300))
+@settings(max_examples=200, deadline=None)
+def test_fuzz_password_hash_text_never_raises(encoded_hash: str) -> None:
+    assert isinstance(verify_password("password123", encoded_hash), bool)
+
+
+@given(code=st.text(max_size=300))
+@settings(max_examples=200, deadline=None)
+def test_fuzz_dynamic_code_parser_has_controlled_failures(code: str) -> None:
+    try:
+        ticket_id, window, signature = CheckInService._parse_code(code)
+    except ValidationError:
+        return
+
+    assert ticket_id > 0
+    assert window >= 0
+    assert signature
