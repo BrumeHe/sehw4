@@ -7,6 +7,8 @@ from ticketing.errors import NotFoundError
 from ticketing.models.entities import AuditLog, Notification
 from ticketing.models.enums import AuditResult, NotificationType
 from ticketing.repositories.support import AuditLogRepository, NotificationRepository
+from ticketing.repositories.users import UserRepository
+from ticketing.services.access import AccessControl
 
 
 class NotificationService:
@@ -17,6 +19,7 @@ class NotificationService:
     ) -> None:
         self.notifications = NotificationRepository(database)
         self.clock = clock
+        self.access = AccessControl(database)
 
     def send(
         self,
@@ -36,9 +39,11 @@ class NotificationService:
         )
 
     def list_for_user(self, user_id: int) -> list[Notification]:
+        self.access.get_active_user(user_id)
         return self.notifications.list_for_user(user_id)
 
     def mark_read(self, user_id: int, notification_id: int) -> None:
+        self.access.get_active_user(user_id)
         if not self.notifications.mark_read(notification_id, user_id):
             raise NotFoundError("通知不存在或不属于当前用户")
 
@@ -51,6 +56,7 @@ class AuditService:
     ) -> None:
         self.logs = AuditLogRepository(database)
         self.clock = clock
+        self.users = UserRepository(database)
 
     def record(
         self,
@@ -61,6 +67,8 @@ class AuditService:
         details: str,
         result: AuditResult = AuditResult.SUCCESS,
     ) -> AuditLog:
+        if actor_id is not None and self.users.get_by_id(actor_id) is None:
+            actor_id = None
         return self.logs.create(
             AuditLog(
                 actor_id=actor_id,

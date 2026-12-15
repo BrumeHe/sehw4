@@ -1,7 +1,8 @@
 import base64
 
 import pytest
-from hypothesis import HealthCheck, given, settings, strategies as st
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
 
 from ticketing.database import Database
 from ticketing.errors import NotFoundError, ValidationError

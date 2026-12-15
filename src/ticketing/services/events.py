@@ -268,6 +268,12 @@ class EventService:
         session = self.get_session(session_id)
         event = self._get_event(session.event_id)
         self._check_event_manager(actor, event)
+        if (
+            Role.ADMIN in actor.roles
+            and event.organizer_id != actor_id
+            and event.status is EventStatus.DRAFT
+        ):
+            raise PermissionDeniedError("管理员不能处置他人的活动草稿")
         if session.status is not SessionStatus.SCHEDULED:
             raise ConflictError("当前场次已取消或结束")
         if event.status in (EventStatus.CANCELLED, EventStatus.ENDED):
