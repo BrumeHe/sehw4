@@ -3,7 +3,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from ticketing.database import Database
-from ticketing.errors import PermissionDeniedError
+from ticketing.errors import NotFoundError, PermissionDeniedError
 from ticketing.models.entities import Category, User
 from ticketing.models.enums import (
     AccountStatus,
@@ -12,8 +12,10 @@ from ticketing.models.enums import (
     SessionStatus,
 )
 from ticketing.repositories.events import CategoryRepository
+from ticketing.repositories.support import AuditLogRepository
 from ticketing.repositories.users import UserRepository
 from ticketing.services.events import EventInput, EventService, TicketTypeInput
+from ticketing.services.registrations import RegistrationService
 from ticketing.services.support import NotificationService
 
 NOW = datetime(2026, 4, 1, 9, 0, tzinfo=UTC)
@@ -103,3 +105,15 @@ def test_admin_cannot_cancel_session_of_another_users_draft(
         events.cancel_session(admin.user_id, session.session_id, "Admin intervention")
 
     assert events.get_session(session.session_id).status is SessionStatus.SCHEDULED
+
+
+def test_unknown_actor_registration_preserves_not_found_error(
+    database: Database,
+) -> None:
+    with pytest.raises(NotFoundError, match="用户不存在"):
+        RegistrationService(database).register(1, 1)
+
+    logs = AuditLogRepository(database).list_recent(action="REGISTER_EVENT")
+    assert len(logs) == 1
+    assert logs[0].actor_id is None
+    assert logs[0].result.value == "FAILURE"

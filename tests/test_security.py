@@ -75,7 +75,7 @@ def test_verify_password_rejects_oversized_scrypt_cost() -> None:
     assert verify_password(PASSWORD, make_encoded_hash(n=2**1000)) is False
 
 
-def test_verify_password_rejects_nonstandard_cost_parameters() -> None:
+def test_verify_password_handles_nonstandard_cost_parameters() -> None:
     assert verify_password(PASSWORD, make_encoded_hash(n=2, r=1, p=1)) is False
 
 

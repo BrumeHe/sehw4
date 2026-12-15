@@ -1,10 +1,13 @@
 import base64
 
-from hypothesis import given, settings, strategies as st
+import pytest
+from hypothesis import HealthCheck, given, settings, strategies as st
 
-from ticketing.errors import ValidationError
+from ticketing.database import Database
+from ticketing.errors import NotFoundError, ValidationError
 from ticketing.security import KEY_LENGTH, SALT_LENGTH, verify_password
 from ticketing.services.check_in import CheckInService
+from ticketing.services.registrations import RegistrationService
 
 SALT = base64.b64encode(b"s" * SALT_LENGTH).decode("ascii")
 KEY = base64.b64encode(b"k" * KEY_LENGTH).decode("ascii")
@@ -35,3 +38,17 @@ def test_fuzz_dynamic_code_parser_has_controlled_failures(code: str) -> None:
     assert ticket_id > 0
     assert window >= 0
     assert signature
+
+
+@given(actor_id=st.integers(min_value=1, max_value=64))
+@settings(
+    max_examples=25,
+    deadline=None,
+    suppress_health_check=[HealthCheck.function_scoped_fixture],
+)
+def test_fuzz_unknown_actor_has_controlled_failure(
+    database: Database,
+    actor_id: int,
+) -> None:
+    with pytest.raises(NotFoundError):
+        RegistrationService(database).register(actor_id, 1)
