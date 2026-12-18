@@ -29,6 +29,13 @@ from ticketing.repositories.registrations import (
     CheckInTicketRepository,
     RegistrationRepository,
 )
+from ticketing.rules import (
+    next_waitlist_position,
+    registration_cancellable,
+    registration_participant_allowed,
+    registration_request_allowed,
+    should_promote,
+)
 from ticketing.services.access import AccessControl
 from ticketing.services.support import AuditService, NotificationService
 
@@ -99,19 +106,27 @@ class RegistrationService:
         self._validate_participant(actor_id, event, actor.roles)
 
         now = self.clock()
-        if event.status is not EventStatus.PUBLISHED:
-            raise ConflictError("活动尚未发布或已停止报名")
-        if session.status is not SessionStatus.SCHEDULED:
-            raise ConflictError("该场次已取消或结束")
-        if now >= session.registration_deadline or now >= session.end_time:
-            raise ConflictError("该场次报名已截止")
-        if (
+        has_current_registration = (
             self.registrations.find_current_for_user_session(
                 actor_id,
                 session.session_id,
             )
             is not None
+        )
+        if not registration_request_allowed(
+            event.status.value,
+            session.status.value,
+            int(now.timestamp() * 1000000),
+            int(session.registration_deadline.timestamp() * 1000000),
+            int(session.end_time.timestamp() * 1000000),
+            has_current_registration,
         ):
+            if event.status is not EventStatus.PUBLISHED:
+                raise ConflictError("活动尚未发布或已停止报名")
+            if session.status is not SessionStatus.SCHEDULED:
+                raise ConflictError("该场次已取消或结束")
+            if now >= session.registration_deadline or now >= session.end_time:
+                raise ConflictError("该场次报名已截止")
             raise ConflictError("你已报名或候补该场次，不能重复报名")
 
         if self.ticket_types.try_occupy_slot(ticket_type_id):
@@ -132,8 +147,11 @@ class RegistrationService:
                 ticket_type_id,
                 RegistrationStatus.WAITLISTED,
             )
-            waitlist_limit = ticket_type.capacity // 2
-            if waitlist_count >= waitlist_limit:
+            position = next_waitlist_position(
+                ticket_type.capacity,
+                waitlist_count,
+            )
+            if position < 0:
                 raise ConflictError("活动名额和候补名额均已满")
             registration = self.registrations.create(
                 Registration(
@@ -142,9 +160,7 @@ class RegistrationService:
                     session_id=session.session_id,
                     ticket_type_id=ticket_type_id,
                     status=RegistrationStatus.WAITLISTED,
-                    queue_position=self.registrations.next_queue_position(
-                        ticket_type_id
-                    ),
+                    queue_position=position,
                     registered_at=now,
                 )
             )
@@ -164,10 +180,7 @@ class RegistrationService:
         registration = self.registrations.get_by_id(registration_id)
         if registration is None or registration.user_id != actor_id:
             raise NotFoundError("报名记录不存在或不属于当前用户")
-        if registration.status not in (
-            RegistrationStatus.CONFIRMED,
-            RegistrationStatus.WAITLISTED,
-        ):
+        if not registration_cancellable(registration.status.value):
             raise ConflictError("当前报名状态不能取消")
 
         cancelled = replace(
@@ -177,21 +190,24 @@ class RegistrationService:
         )
         self.registrations.update(cancelled)
         promoted: Registration | None = None
-        if registration.status is RegistrationStatus.CONFIRMED:
-            waitlisted = self.registrations.list_waitlisted(registration.ticket_type_id)
-            if waitlisted:
-                promoted = replace(
-                    waitlisted[0],
-                    status=RegistrationStatus.CONFIRMED,
-                    queue_position=None,
-                )
-                self.registrations.update(promoted)
-                self._create_check_in_ticket(
-                    promoted.registration_id,
-                    self.clock(),
-                )
-            else:
-                self.ticket_types.release_slot(registration.ticket_type_id)
+        waitlisted = (
+            self.registrations.list_waitlisted(registration.ticket_type_id)
+            if registration.status is RegistrationStatus.CONFIRMED
+            else []
+        )
+        if should_promote(registration.status.value, len(waitlisted)):
+            promoted = replace(
+                waitlisted[0],
+                status=RegistrationStatus.CONFIRMED,
+                queue_position=None,
+            )
+            self.registrations.update(promoted)
+            self._create_check_in_ticket(
+                promoted.registration_id,
+                self.clock(),
+            )
+        elif registration.status is RegistrationStatus.CONFIRMED:
+            self.ticket_types.release_slot(registration.ticket_type_id)
 
         self._reindex_waitlist(registration.ticket_type_id)
         if promoted is not None:
@@ -218,11 +234,15 @@ class RegistrationService:
         event: Event,
         roles: tuple[Role, ...],
     ) -> None:
-        if Role.ADMIN in roles:
-            raise PermissionDeniedError("管理员不能报名活动")
-        if event.organizer_id == actor_id:
-            raise PermissionDeniedError("组织者不能报名自己组织的活动")
-        if self.staff.is_assigned(event.event_id, actor_id):
+        if not registration_participant_allowed(
+            Role.ADMIN in roles,
+            event.organizer_id == actor_id,
+            self.staff.is_assigned(event.event_id, actor_id),
+        ):
+            if Role.ADMIN in roles:
+                raise PermissionDeniedError("管理员不能报名活动")
+            if event.organizer_id == actor_id:
+                raise PermissionDeniedError("组织者不能报名自己组织的活动")
             raise PermissionDeniedError("检票人员不能报名自己负责的活动")
 
     def _create_check_in_ticket(self, registration_id: int, now: datetime) -> None:

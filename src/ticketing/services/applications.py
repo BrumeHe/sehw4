@@ -11,6 +11,7 @@ from ticketing.repositories.users import (
     OrganizerApplicationRepository,
     UserRepository,
 )
+from ticketing.rules import application_review_allowed, application_submission_allowed
 from ticketing.services.access import AccessControl
 from ticketing.services.support import AuditService, NotificationService
 
@@ -32,11 +33,15 @@ class OrganizerApplicationService:
     def submit(self, actor_id: int, material: str) -> OrganizerApplication:
         user = self.access.require_role(actor_id, Role.PARTICIPANT)
         material = material.strip()
-        if not material:
-            raise ValidationError("申请材料不能为空")
-        if Role.ORGANIZER in user.roles:
-            raise ConflictError("当前账号已经具备组织者资质")
-        if self.applications.get_pending_for_user(actor_id) is not None:
+        if not application_submission_allowed(
+            Role.ORGANIZER in user.roles,
+            self.applications.get_pending_for_user(actor_id) is not None,
+            len(material),
+        ):
+            if not material:
+                raise ValidationError("申请材料不能为空")
+            if Role.ORGANIZER in user.roles:
+                raise ConflictError("当前账号已经具备组织者资质")
             raise ConflictError("已有待审核的组织者资质申请")
 
         application = self.applications.create(
@@ -76,10 +81,14 @@ class OrganizerApplicationService:
         application = self.applications.get_by_id(application_id)
         if application is None:
             raise NotFoundError("组织者资质申请不存在")
-        if application.status is not ApplicationStatus.PENDING:
-            raise ConflictError("该申请已完成审核")
         comment = comment.strip()
-        if not approve and not comment:
+        if not application_review_allowed(
+            application.status.value,
+            approve,
+            len(comment),
+        ):
+            if application.status is not ApplicationStatus.PENDING:
+                raise ConflictError("该申请已完成审核")
             raise ValidationError("驳回申请时必须填写原因")
 
         reviewed = replace(

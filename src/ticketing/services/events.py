@@ -35,6 +35,22 @@ from ticketing.repositories.events import (
 )
 from ticketing.repositories.registrations import RegistrationRepository
 from ticketing.repositories.users import UserRepository
+from ticketing.rules import (
+    category_name_valid,
+    category_usable,
+    event_cancellation_allowed,
+    event_editable,
+    event_review_allowed,
+    event_should_end,
+    event_submission_allowed,
+    names_unique,
+    registration_after_event_cancel,
+    registration_after_session_end,
+    session_cancellation_allowed,
+    session_times_valid,
+    staff_assignment_allowed,
+    ticket_capacity_valid,
+)
 from ticketing.services.access import AccessControl
 from ticketing.services.support import AuditService, NotificationService
 
@@ -77,7 +93,7 @@ class CategoryService:
     def create(self, actor_id: int, name: str) -> Category:
         self.access.require_role(actor_id, Role.ADMIN)
         name = name.strip()
-        if not name:
+        if not category_name_valid(len(name)):
             raise ValidationError("分类名称不能为空")
         try:
             return self.categories.create(Category(name=name, enabled=True))
@@ -87,7 +103,7 @@ class CategoryService:
     def rename(self, actor_id: int, category_id: int, name: str) -> None:
         self.access.require_role(actor_id, Role.ADMIN)
         name = name.strip()
-        if not name:
+        if not category_name_valid(len(name)):
             raise ValidationError("分类名称不能为空")
         try:
             updated = self.categories.update_name(category_id, name)
@@ -158,7 +174,7 @@ class EventService:
 
     def update_event(self, actor_id: int, event_id: int, data: EventInput) -> Event:
         event = self._get_owned_event(actor_id, event_id)
-        if event.status not in (EventStatus.DRAFT, EventStatus.REJECTED):
+        if not event_editable(event.status.value):
             raise ConflictError("只有草稿或已驳回活动可以编辑")
         data = self._validate_data(data)
         session_inputs = self._session_inputs(data)
@@ -190,18 +206,28 @@ class EventService:
 
     def submit_for_review(self, actor_id: int, event_id: int) -> Event:
         event = self._get_owned_event(actor_id, event_id)
-        if event.status not in (EventStatus.DRAFT, EventStatus.REJECTED):
-            raise ConflictError("当前活动状态不能提交审核")
         sessions = [
             session
             for session in self.sessions.list_for_event(event_id)
             if session.status is SessionStatus.SCHEDULED
         ]
-        if not sessions:
-            raise ValidationError("活动至少需要一个有效场次")
-        for session in sessions:
-            if not self.ticket_types.list_for_session(session.session_id):
-                raise ValidationError(f"场次“{session.name}”至少需要一个票种")
+        sessions_with_tickets = sum(
+            1
+            for session in sessions
+            if self.ticket_types.list_for_session(session.session_id)
+        )
+        if not event_submission_allowed(
+            event.status.value,
+            len(sessions),
+            sessions_with_tickets,
+        ):
+            if event.status not in (EventStatus.DRAFT, EventStatus.REJECTED):
+                raise ConflictError("当前活动状态不能提交审核")
+            if not sessions:
+                raise ValidationError("活动至少需要一个有效场次")
+            for session in sessions:
+                if not self.ticket_types.list_for_session(session.session_id):
+                    raise ValidationError(f"场次“{session.name}”至少需要一个票种")
         submitted = replace(
             event,
             status=EventStatus.PENDING_REVIEW,
@@ -228,10 +254,10 @@ class EventService:
     ) -> Event:
         self.access.require_role(actor_id, Role.ADMIN)
         event = self._get_event(event_id)
-        if event.status is not EventStatus.PENDING_REVIEW:
-            raise ConflictError("该活动不在待审核状态")
         comment = comment.strip()
-        if not approve and not comment:
+        if not event_review_allowed(event.status.value, approve, len(comment)):
+            if event.status is not EventStatus.PENDING_REVIEW:
+                raise ConflictError("该活动不在待审核状态")
             raise ValidationError("驳回活动时必须填写原因")
         reviewed = replace(
             event,
@@ -268,18 +294,24 @@ class EventService:
         session = self.get_session(session_id)
         event = self._get_event(session.event_id)
         self._check_event_manager(actor, event)
-        if (
-            Role.ADMIN in actor.roles
-            and event.organizer_id != actor_id
-            and event.status is EventStatus.DRAFT
-        ):
-            raise PermissionDeniedError("管理员不能处置他人的活动草稿")
-        if session.status is not SessionStatus.SCHEDULED:
-            raise ConflictError("当前场次已取消或结束")
-        if event.status in (EventStatus.CANCELLED, EventStatus.ENDED):
-            raise ConflictError("活动已取消或结束")
+        is_admin = Role.ADMIN in actor.roles
+        is_owner = Role.ORGANIZER in actor.roles and event.organizer_id == actor_id
         reason = reason.strip()
-        if not reason:
+        if not session_cancellation_allowed(
+            is_admin,
+            is_owner,
+            event.status.value,
+            session.status.value,
+            len(reason),
+        ):
+            if not is_admin and not is_owner:
+                raise PermissionDeniedError("只能管理自己组织的活动")
+            if is_admin and not is_owner and event.status is EventStatus.DRAFT:
+                raise PermissionDeniedError("管理员不能处置他人的活动草稿")
+            if session.status is not SessionStatus.SCHEDULED:
+                raise ConflictError("当前场次已取消或结束")
+            if event.status in (EventStatus.CANCELLED, EventStatus.ENDED):
+                raise ConflictError("活动已取消或结束")
             raise ValidationError("取消场次必须填写原因")
 
         cancelled = replace(session, status=SessionStatus.CANCELLED)
@@ -315,18 +347,23 @@ class EventService:
         event = self._get_event(event_id)
         is_admin = Role.ADMIN in actor.roles
         is_owner = Role.ORGANIZER in actor.roles and event.organizer_id == actor_id
-        if not is_admin and not is_owner:
-            raise PermissionDeniedError("只能取消自己组织的活动")
-        if is_admin and not is_owner and event.status is EventStatus.DRAFT:
-            raise PermissionDeniedError("管理员不能处置他人的活动草稿")
-        if event.status not in (
-            EventStatus.DRAFT,
-            EventStatus.PENDING_REVIEW,
-            EventStatus.PUBLISHED,
-        ):
-            raise ConflictError("当前活动状态不能取消")
         reason = reason.strip()
-        if not reason:
+        if not event_cancellation_allowed(
+            is_admin,
+            is_owner,
+            event.status.value,
+            len(reason),
+        ):
+            if not is_admin and not is_owner:
+                raise PermissionDeniedError("只能取消自己组织的活动")
+            if is_admin and not is_owner and event.status is EventStatus.DRAFT:
+                raise PermissionDeniedError("管理员不能处置他人的活动草稿")
+            if event.status not in (
+                EventStatus.DRAFT,
+                EventStatus.PENDING_REVIEW,
+                EventStatus.PUBLISHED,
+            ):
+                raise ConflictError("当前活动状态不能取消")
             raise ValidationError("取消活动必须填写原因")
 
         cancelled = replace(
@@ -370,20 +407,20 @@ class EventService:
                 for registration in self.registrations.list_for_session(
                     session.session_id
                 ):
-                    if registration.status is RegistrationStatus.CONFIRMED:
-                        updated = replace(
-                            registration,
-                            status=RegistrationStatus.ABSENT,
-                        )
-                    elif registration.status is RegistrationStatus.WAITLISTED:
-                        updated = replace(
-                            registration,
-                            status=RegistrationStatus.CANCELLED,
-                            queue_position=None,
-                        )
-                    else:
+                    updated_status = registration_after_session_end(
+                        registration.status.value
+                    )
+                    if updated_status == registration.status.value:
                         continue
-                    self.registrations.update(updated)
+                    self.registrations.update(
+                        replace(
+                            registration,
+                            status=RegistrationStatus(updated_status),
+                            queue_position=None
+                            if updated_status == "CANCELLED"
+                            else registration.queue_position,
+                        )
+                    )
                 self.audit.record(
                     None,
                     "END_SESSION",
@@ -392,10 +429,17 @@ class EventService:
                     "场次到达结束时间，自动结束",
                 )
                 all_sessions = self.sessions.list_for_event(event.event_id)
-                if all(
-                    item.status in (SessionStatus.ENDED, SessionStatus.CANCELLED)
-                    for item in all_sessions
-                ) and any(item.status is SessionStatus.ENDED for item in all_sessions):
+                ended_count = sum(
+                    item.status is SessionStatus.ENDED for item in all_sessions
+                )
+                cancelled_count = sum(
+                    item.status is SessionStatus.CANCELLED for item in all_sessions
+                )
+                if event_should_end(
+                    len(all_sessions),
+                    ended_count,
+                    cancelled_count,
+                ):
                     ended = replace(
                         event,
                         status=EventStatus.ENDED,
@@ -414,7 +458,7 @@ class EventService:
 
     def assign_staff(self, actor_id: int, event_id: int, user_id: int) -> None:
         event = self._get_owned_event(actor_id, event_id)
-        if event.status in (EventStatus.CANCELLED, EventStatus.ENDED):
+        if not staff_assignment_allowed(event.status.value):
             raise ConflictError("已取消或已结束活动不能分配检票人员")
         self.access.get_active_user(user_id)
         with self.database.transaction():
@@ -531,13 +575,13 @@ class EventService:
         category = self.categories.get_by_id(cleaned.category_id)
         if category is None:
             raise NotFoundError("活动分类不存在")
-        if not category.enabled:
+        if not category_usable(category.enabled):
             raise ValidationError("已停用分类不能用于活动")
         if not cleaned.sessions:
             self._validate_session(self._legacy_session(cleaned))
         if cleaned.sessions:
             names = [session.name.casefold() for session in cleaned.sessions]
-            if len(set(names)) != len(names):
+            if not names_unique(len(set(names)), len(names)):
                 raise ValidationError("同一活动的场次名称不能重复")
         return cleaned
 
@@ -555,14 +599,18 @@ class EventService:
         times = (cleaned.start_time, cleaned.end_time, cleaned.registration_deadline)
         if any(value.utcoffset() is None for value in times):
             raise ValidationError("场次时间必须包含时区")
-        if cleaned.start_time >= cleaned.end_time:
-            raise ValidationError("场次开始时间必须早于结束时间")
-        if cleaned.registration_deadline > cleaned.start_time:
+        if not session_times_valid(
+            int(cleaned.start_time.timestamp() * 1000000),
+            int(cleaned.end_time.timestamp() * 1000000),
+            int(cleaned.registration_deadline.timestamp() * 1000000),
+        ):
+            if cleaned.start_time >= cleaned.end_time:
+                raise ValidationError("场次开始时间必须早于结束时间")
             raise ValidationError("报名截止时间不能晚于场次开始时间")
         if not cleaned.ticket_types:
             raise ValidationError(f"场次“{cleaned.name}”至少需要一个票种")
         names = [ticket.name.casefold() for ticket in cleaned.ticket_types]
-        if len(set(names)) != len(names):
+        if not names_unique(len(set(names)), len(names)):
             raise ValidationError(f"场次“{cleaned.name}”的票种名称不能重复")
         return cleaned
 
@@ -575,7 +623,7 @@ class EventService:
         )
         if any(not ticket.name for ticket in cleaned):
             raise ValidationError("票种名称不能为空")
-        if any(ticket.capacity <= 0 for ticket in cleaned):
+        if any(not ticket_capacity_valid(ticket.capacity) for ticket in cleaned):
             raise ValidationError("票种容量必须为正整数")
         return cleaned
 
@@ -640,15 +688,13 @@ class EventService:
         session_name: str | None = None,
     ) -> None:
         for registration in registrations:
-            if registration.status not in (
-                RegistrationStatus.CONFIRMED,
-                RegistrationStatus.WAITLISTED,
-            ):
+            updated_status = registration_after_event_cancel(registration.status.value)
+            if updated_status == registration.status.value:
                 continue
             self.registrations.update(
                 replace(
                     registration,
-                    status=RegistrationStatus.CANCELLED,
+                    status=RegistrationStatus(updated_status),
                     queue_position=None,
                 )
             )
