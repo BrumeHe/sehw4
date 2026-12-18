@@ -3,7 +3,6 @@ from ticketing.errors import ConflictError, NotFoundError
 from ticketing.models.entities import User
 from ticketing.models.enums import AccountStatus, EventStatus, Role
 from ticketing.repositories.users import UserRepository
-from ticketing.rules import admin_disable_allowed
 from ticketing.services.access import AccessControl
 from ticketing.services.events import EventService
 
@@ -27,13 +26,7 @@ class AdminService:
         target = self.users.get_by_id(target_user_id)
         if target is None:
             raise NotFoundError("用户不存在")
-        if not admin_disable_allowed(
-            actor_id,
-            target_user_id,
-            target.account_status.value,
-        ):
-            if actor_id == target_user_id:
-                raise ConflictError("管理员不能禁用自己的账号")
+        if target.account_status is AccountStatus.DISABLED:
             raise ConflictError("该账号已被禁用")
 
         with self.database.transaction(immediate=True):

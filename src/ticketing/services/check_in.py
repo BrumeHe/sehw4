@@ -4,7 +4,7 @@ import hmac
 import secrets
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from ticketing.clock import utc_now
 from ticketing.database import Database
@@ -33,13 +33,6 @@ from ticketing.repositories.registrations import (
     RegistrationRepository,
 )
 from ticketing.repositories.support import SettingsRepository
-from ticketing.rules import (
-    check_in_allowed,
-    check_in_time_allowed,
-    code_generation_allowed,
-    dynamic_code_current,
-    dynamic_code_parts_valid,
-)
 from ticketing.services.access import AccessControl
 from ticketing.services.support import AuditService
 
@@ -84,14 +77,9 @@ class CheckInService:
         if event is None:
             raise NotFoundError("活动不存在")
         now = self.clock()
-        if not code_generation_allowed(
-            event.status.value,
-            session.status.value,
-            int(now.timestamp() * 1000000),
-            int(session.end_time.timestamp() * 1000000),
-        ):
-            if event.status is not EventStatus.PUBLISHED:
-                raise ConflictError("活动已取消或结束，不能出示签到码")
+        if event.status is not EventStatus.PUBLISHED:
+            raise ConflictError("活动已取消或结束，不能出示签到码")
+        if session.status is not SessionStatus.SCHEDULED or now >= session.end_time:
             raise ConflictError("场次已取消或结束，不能出示签到码")
         ticket = self.tickets.get_by_registration_id(registration_id)
         if ticket is None:
@@ -148,25 +136,20 @@ class CheckInService:
         event = self.events.get_by_id(session.event_id)
         if event is None:
             raise NotFoundError("活动不存在")
-        is_assigned = self.staff.is_assigned(session.event_id, actor_id)
-        if not is_assigned:
+        if not self.staff.is_assigned(session.event_id, actor_id):
             raise PermissionDeniedError("你不是该活动的检票人员")
         now = self.clock()
         if event.status is not EventStatus.PUBLISHED:
             raise ConflictError("活动当前不能验票")
         if session.status is not SessionStatus.SCHEDULED:
             raise ConflictError("场次已取消或结束，不能验票")
-        if not check_in_time_allowed(
-            int(now.timestamp() * 1000000),
-            int(session.start_time.timestamp() * 1000000),
-            int(session.end_time.timestamp() * 1000000),
-        ):
+        if now < session.start_time - timedelta(minutes=60) or now > session.end_time:
             raise ConflictError("当前时间不在该场次的验票时间范围内")
         ticket_id, window, signature = self._parse_code(code)
         expected = self._sign(ticket_id, window)
         if not hmac.compare_digest(signature, expected):
             raise ValidationError("动态签到码无效")
-        if not dynamic_code_current(window, self._window(now)):
+        if window != self._window(now):
             raise ValidationError("动态签到码已过期")
 
         with self.database.transaction(immediate=True):
@@ -176,17 +159,9 @@ class CheckInService:
             registration = self.registrations.get_by_id(ticket.registration_id)
             if registration is None:
                 raise NotFoundError("报名记录不存在")
-            if not check_in_allowed(
-                event.status.value,
-                session.status.value,
-                is_assigned,
-                registration.session_id,
-                session_id,
-                registration.status.value,
-                ticket.redeemed_at is not None,
-            ):
-                if registration.session_id != session_id:
-                    raise ValidationError("签到码不属于当前场次")
+            if registration.session_id != session_id:
+                raise ValidationError("签到码不属于当前场次")
+            if registration.status is not RegistrationStatus.CONFIRMED:
                 raise ConflictError("报名记录已签到或不可验票")
             checked_in = replace(
                 registration,
@@ -236,6 +211,6 @@ class CheckInService:
             window = int(parts[1])
         except ValueError as error:
             raise ValidationError("动态签到码格式无效") from error
-        if not dynamic_code_parts_valid(ticket_id, window, len(parts[2])):
+        if ticket_id <= 0 or window < 0 or not parts[2]:
             raise ValidationError("动态签到码格式无效")
         return ticket_id, window, parts[2]

@@ -8,7 +8,6 @@ from ticketing.errors import AuthenticationError, ConflictError, ValidationError
 from ticketing.models.entities import User
 from ticketing.models.enums import AccountStatus, AuditResult, Role
 from ticketing.repositories.users import UserRepository
-from ticketing.rules import account_is_active, registration_fields_valid
 from ticketing.security import hash_password, verify_password
 from ticketing.services.support import AuditService
 
@@ -34,14 +33,9 @@ class AuthService:
         student_id = student_id.strip()
         username = username.strip()
         name = name.strip()
-        if not registration_fields_valid(
-            len(student_id),
-            len(username),
-            len(password),
-            len(name),
-        ):
-            if not student_id or not username or not name:
-                raise ValidationError("学号、用户名和姓名不能为空")
+        if not student_id or not username or not name:
+            raise ValidationError("学号、用户名和姓名不能为空")
+        if not 8 <= len(password) <= 128:
             raise ValidationError("密码长度必须为 8 至 128 个字符")
 
         try:
@@ -88,7 +82,7 @@ class AuthService:
                 AuditResult.FAILURE,
             )
             raise AuthenticationError("用户名或密码错误")
-        if not account_is_active(user.account_status.value):
+        if user.account_status is not AccountStatus.ACTIVE:
             self.audit.record(
                 user.user_id,
                 "LOGIN",

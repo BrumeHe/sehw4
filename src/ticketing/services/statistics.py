@@ -15,7 +15,6 @@ from ticketing.repositories.events import (
 from ticketing.repositories.registrations import RegistrationRepository
 from ticketing.repositories.support import AuditLogRepository
 from ticketing.repositories.users import UserRepository
-from ticketing.rules import event_data_access_allowed
 from ticketing.services.access import AccessControl
 
 
@@ -201,10 +200,7 @@ class StatisticsService:
         event = self.events.get_by_id(event_id)
         if event is None:
             raise NotFoundError("活动不存在")
-        if not event_data_access_allowed(
-            Role.ADMIN in actor.roles,
-            event.organizer_id == actor_id,
-        ):
+        if Role.ADMIN not in actor.roles and event.organizer_id != actor_id:
             raise PermissionDeniedError("只能查看或导出自己活动的数据")
         return event
 
